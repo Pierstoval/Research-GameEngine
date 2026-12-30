@@ -3,9 +3,9 @@ import {
     StackMiddleware,
     StateContext,
     UpdateSettingsMiddleware
-} from "./Middleware.ts";
-import type {InternalGameSettings, Settings} from "./Settings.ts";
-import {TickLoop} from "./TickLoop.ts";
+} from "./Middleware";
+import {TickLoop} from "./TickLoop";
+import type {InternalGameSettings, Settings} from "./Settings";
 
 export type RunningState = 'running'|'paused'|'stopped'|'uninitialized';
 
@@ -31,14 +31,14 @@ export class Engine {
             runningState: this.runningState,
             lastInput: null,
             newSettings: {},
-            stateData: internalGameSettings.startState,
+            stateData: internalGameSettings.startState ?? {},
         };
 
         this.startMiddlewares = internalGameSettings.middlewares.start;
         this.inputMiddlewares = internalGameSettings.middlewares.input;
         this.tickMiddlewares = internalGameSettings.middlewares.tick;
 
-        this.tickLoop = new TickLoop(this, this.tickMiddlewares, this.stateContext, settings.tickInterval);
+        this.tickLoop = new TickLoop(this, this.tickMiddlewares, this.stateContext, settings.tickInterval || 0);
     }
 
     public async input(input: IncomingInput) {

@@ -1,5 +1,5 @@
-import {StackMiddleware, StateContext} from "./Middleware.ts";
-import {Engine} from "./Engine.ts";
+import {StackMiddleware, StateContext} from "./Middleware";
+import {Engine} from "./Engine";
 
 export class TickLoop {
     private intervalId: number = 0;
@@ -10,6 +10,7 @@ export class TickLoop {
 
     public constructor(engine: Engine, tickMiddlewares: StackMiddleware, baseContext: StateContext, intervalInMs: number) {
         this.engine = engine;
+        this._context = baseContext;
         this.tickMiddlewares = tickMiddlewares;
         this._tickIntervalInMs = intervalInMs;
     }

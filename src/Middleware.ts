@@ -1,5 +1,5 @@
-import type {IncomingInput, RunningState} from "./Engine.ts";
-import {Engine} from "./Engine.ts";
+import type {IncomingInput, RunningState} from "./Engine";
+import {Engine} from "./Engine";
 
 export interface MiddlewareInterface {
     handle(context: StateContext, engine: Engine, stack: MiddlewareInterface): Promise<void>;
@@ -59,7 +59,7 @@ export class CallbackMiddleware implements MiddlewareInterface {
 export class UpdateSettingsMiddleware implements MiddlewareInterface {
     handle(context: StateContext, engine: Engine, stack: MiddlewareInterface): Promise<void> {
         Object.entries(context.newSettings).forEach(([key, value]) => {
-            if (key === 'tickInterval' && !isNaN(value)) {
+            if (key === 'tickInterval' && !isNaN(Number(value))) {
                 engine.tickLoop.updateInterval(Number(value))
             }
         })
