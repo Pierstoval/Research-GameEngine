@@ -1,26 +1,45 @@
-import type {MiddlewareInterface} from "./Middleware";
-import {StackMiddleware} from "./Middleware";
+import type {MiddlewareInterface} from "./Middleware.ts";
 
-type PublicSettingsMiddlewares = Array<MiddlewareInterface>;
+/**
+ * Used when no tick interval is configured.
+ */
+export const DEFAULT_TICK_INTERVAL_MS = 20;
 
-export type Settings<S = PublicSettingsMiddlewares> = {
-    tickInterval?: number,
+/**
+ * Settings that can be changed while the engine runs,
+ * either with "Engine.updateSettings()" or through "context.newSettings" in a middleware.
+ */
+export type RuntimeSettings = {
+    // Time between two automatic ticks, in milliseconds.
+    // "0" disables automatic ticks: the engine then ticks only on manual actions (start, input, pause, resume).
+    // Defaults to DEFAULT_TICK_INTERVAL_MS.
+    tickInterval: number,
+};
 
+export type Settings = Partial<RuntimeSettings> & {
+    // Initial content of "context.stateData". It is copied, the engine never changes the given object.
     startState?: null|Record<string, unknown>,
 
-    middlewares: {
+    // Receives the errors thrown by automatic ticks, as nobody awaits them.
+    // Defaults to logging them with "console.error".
+    onError?: (error: unknown) => void,
+
+    middlewares?: {
         // First and only launch of the game. If no current scene is available, it'll usually render one.
-        start: S,
+        start?: Array<MiddlewareInterface>,
 
-        // When receiving output from any kind of client connected to the game
-        // Will usually contain middlewares like this: "validate input", "interact", and maybe "render"
-        input: S,
+        // When receiving input from any kind of client connected to the game.
+        // Will usually contain middlewares like this: "validate input", "interact".
+        input?: Array<MiddlewareInterface>,
 
-        // Executed by the tickStrategy object, and usually contains "render" middlewares
-        // In realtime, for instance, it'll always execute "render" in intervals of time.
-        // In "PlayerClockwiseStrategy", it'll do render after "input" middlewares are all called
-        tick: S,
+        // Executed at every tick, and usually contains "render" middlewares.
+        // A tick happens at every "tickInterval", and also right after "start", "input", "pause" and "resume".
+        tick?: Array<MiddlewareInterface>,
     },
 };
 
-export type InternalGameSettings = Settings<StackMiddleware>;
+export function assertValidTickInterval(value: unknown): asserts value is number {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        throw new Error('Tick interval must be a finite number of milliseconds greater than or equal to zero, got: '+String(value));
+    }
+}

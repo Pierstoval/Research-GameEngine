@@ -1,56 +1,93 @@
-import {StackMiddleware, StateContext} from "./Middleware";
-import {Engine} from "./Engine";
+import {assertValidTickInterval} from "./Settings.ts";
 
+export type TickCallback = () => Promise<void>;
+export type TickErrorHandler = (error: unknown) => void;
+
+/**
+ * Calls a callback at a fixed interval.
+ * A tick that is still running when the next one is due makes that next one skipped: ticks never overlap.
+ */
 export class TickLoop {
-    private intervalId: number = 0;
-    private _tickIntervalInMs: number;
-    private _context: StateContext;
-    private readonly tickMiddlewares: StackMiddleware;
-    private readonly engine: Engine;
+    private timer: ReturnType<typeof setInterval>|null = null;
+    private started: boolean = false;
+    private ticking: boolean = false;
+    private _intervalInMs: number;
+    private readonly onTick: TickCallback;
+    private readonly onError: TickErrorHandler;
 
-    public constructor(engine: Engine, tickMiddlewares: StackMiddleware, baseContext: StateContext, intervalInMs: number) {
-        this.engine = engine;
-        this._context = baseContext;
-        this.tickMiddlewares = tickMiddlewares;
-        this._tickIntervalInMs = intervalInMs;
+    public constructor(onTick: TickCallback, onError: TickErrorHandler, intervalInMs: number) {
+        assertValidTickInterval(intervalInMs);
+
+        this.onTick = onTick;
+        this.onError = onError;
+        this._intervalInMs = intervalInMs;
     }
 
-    get context(): StateContext {
-        return this._context;
+    get intervalInMs(): number {
+        return this._intervalInMs;
     }
 
-    set context(newContext: StateContext) {
-        this._context = newContext;
-    }
-
-    tick(): Promise<void> {
-        const result = this.tickMiddlewares.handle(this.context, this.engine, this.tickMiddlewares);
-        this.tickMiddlewares.reset();
-        return result;
+    get isStarted(): boolean {
+        return this.started;
     }
 
     start(): void {
-        if (this.intervalId > 0) {
+        if (this.started) {
             throw new Error('Tick loop was already started');
         }
 
-        if (!this._tickIntervalInMs) {
-            // Don't start if there is no interval
+        this.started = true;
+        this.arm();
+    }
+
+    stop(): void {
+        this.started = false;
+        this.disarm();
+    }
+
+    /**
+     * Changes the interval. A stopped loop stays stopped.
+     */
+    updateInterval(newIntervalInMs: number): void {
+        assertValidTickInterval(newIntervalInMs);
+
+        this._intervalInMs = newIntervalInMs;
+
+        if (this.started) {
+            this.disarm();
+            this.arm();
+        }
+    }
+
+    private arm(): void {
+        if (this._intervalInMs === 0) {
+            // No timer if there is no interval.
             // This allows users to create a game loop that ticks only on manual actions (like "input").
             return;
         }
 
-        this.intervalId = setInterval(() => this.tick(), this._tickIntervalInMs);
+        this.timer = setInterval(() => this.fire(), this._intervalInMs);
     }
 
-    stop(): void {
-        clearInterval(this.intervalId);
-        this.intervalId = 0;
+    private disarm(): void {
+        if (this.timer !== null) {
+            clearInterval(this.timer);
+            this.timer = null;
+        }
     }
 
-    updateInterval(newIntervalInMs: number): void {
-        this._tickIntervalInMs = newIntervalInMs;
-        this.stop();
-        this.start();
+    private fire(): void {
+        if (this.ticking) {
+            return;
+        }
+
+        this.ticking = true;
+
+        Promise.resolve()
+            .then(() => this.onTick())
+            .catch((error: unknown) => this.onError(error))
+            .finally(() => {
+                this.ticking = false;
+            });
     }
 }
