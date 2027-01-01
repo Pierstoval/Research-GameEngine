@@ -1,3 +1,5 @@
+import type {Clock} from "./Clock.ts";
+import {NativeClock} from "./Clock.ts";
 import type {StateContext} from "./Middleware.ts";
 import {StackMiddleware, UpdateSettingsMiddleware} from "./Middleware.ts";
 import type {RuntimeSettings, Settings} from "./Settings.ts";
@@ -11,16 +13,18 @@ export type IncomingInput = Record<string, unknown>|string|null;
 /**
  * Runs (start, input, tick) are executed one at a time, in the order they were requested.
  *
- * Consequence: from inside a middleware, never await "engine.input()", "engine.pause()" or "engine.resume()".
+ * Consequence: from inside a middleware, never await "engine.input()", "engine.pause()", "engine.resume()" or "engine.idle()".
  * They wait for the current run to finish, which itself would be waiting for them.
  * Call them without "await" there. "engine.stop()" and "engine.updateSettings()" are immediate and safe to use anywhere.
  */
 export class Engine {
     private runningState: RunningState = 'uninitialized';
 
-    private readonly stateData: Record<string, unknown>;
+    private readonly _stateData: Record<string, unknown>;
 
     private readonly tickLoop: TickLoop;
+
+    private readonly clock: Clock;
 
     private readonly startMiddlewares: StackMiddleware;
     private readonly inputMiddlewares: StackMiddleware;
@@ -34,7 +38,8 @@ export class Engine {
         const tickInterval = settings.tickInterval ?? DEFAULT_TICK_INTERVAL_MS;
         assertValidTickInterval(tickInterval);
 
-        this.stateData = {...(settings.startState ?? {})};
+        this._stateData = {...(settings.startState ?? {})};
+        this.clock = settings.clock ?? new NativeClock();
 
         this.startMiddlewares = new StackMiddleware(settings.middlewares?.start ?? []);
         this.inputMiddlewares = new StackMiddleware(settings.middlewares?.input ?? []);
@@ -44,11 +49,16 @@ export class Engine {
             () => this.enqueue(() => this.runTick()),
             settings.onError ?? ((error: unknown) => console.error('Engine tick failed:', error)),
             tickInterval,
+            this.clock,
         );
     }
 
     get state(): RunningState {
         return this.runningState;
+    }
+
+    get stateData(): Record<string, unknown> {
+        return this._stateData;
     }
 
     get tickInterval(): number {
@@ -162,6 +172,21 @@ export class Engine {
         }
     }
 
+    /**
+     * Resolves once every requested run is finished, automatic ticks included.
+     * Like the methods that request a run, it must not be awaited from inside a middleware.
+     */
+    public async idle(): Promise<void> {
+        let queue: Promise<unknown>;
+
+        do {
+            queue = this.queue;
+
+            await this.tickLoop.idle();
+            await queue;
+        } while (queue !== this.queue);
+    }
+
     private isActive(): boolean {
         return this.runningState === 'running' || this.runningState === 'paused';
     }
@@ -191,14 +216,14 @@ export class Engine {
 
     private createContext(input: IncomingInput): StateContext {
         const currentState = (): RunningState => this.runningState;
-        const time = performance.now();
+        const time = this.clock.now();
 
         return {
             get runningState(): RunningState {
                 return currentState();
             },
             lastInput: input,
-            stateData: this.stateData,
+            stateData: this._stateData,
             newSettings: {},
             time,
             deltaTime: this.lastTickTime === null ? 0 : time - this.lastTickTime,

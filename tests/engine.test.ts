@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {MiddlewareInterface, RunningState, StateContext} from '../index.ts';
-import {CallbackMiddleware, DEFAULT_TICK_INTERVAL_MS, Engine, StackMiddleware} from '../index.ts';
-import {sleep} from './helpers.ts';
+import {CallbackMiddleware, DEFAULT_TICK_INTERVAL_MS, Engine, MockClock, StackMiddleware} from '../index.ts';
+import {advance, deferred, yieldToOthers} from './helpers.ts';
 
 test('start state is copied into the state data', async () => {
     const startState = {hp: 10};
@@ -21,24 +21,29 @@ test('start state is copied into the state data', async () => {
 
     assert.equal(seen, 10);
     assert.equal(startState.hp, 10);
+    assert.equal(engine.state, "stopped");
+    assert.equal(engine.stateData.hp, 5);
 });
 
 test('default tick interval is applied, zero disables automatic ticks', async () => {
+    const clock = new MockClock();
     let ticks = 0;
-    const counting = {middlewares: {tick: [new CallbackMiddleware(() => { ticks++; })]}};
+    const counting = {clock, middlewares: {tick: [new CallbackMiddleware(() => { ticks++; })]}};
 
     const automatic = new Engine(counting);
     await automatic.start();
-    await sleep(200);
+    ticks = 0;
+    await advance(clock, automatic, DEFAULT_TICK_INTERVAL_MS, 4);
     await automatic.stop();
-    assert.ok(ticks > 3, 'expected automatic ticks, got '+ticks);
+    assert.equal(ticks, 4);
 
     ticks = 0;
     const manual = new Engine({...counting, tickInterval: 0});
     await manual.start();
-    await sleep(100);
+    await advance(clock, manual, 1000);
     await manual.stop();
     assert.equal(ticks, 1);
+    assert.equal(clock.timerCount, 0);
 });
 
 test('the given middleware arrays are left untouched', () => {
@@ -89,30 +94,49 @@ test('new settings are applied before the tick of the run', async () => {
 });
 
 test('ticks never overlap', async () => {
+    const clock = new MockClock();
+    const gate = deferred();
+    let started = 0;
     let active = 0;
     let max = 0;
     const engine = new Engine({
         tickInterval: 5,
+        clock,
         middlewares: {tick: [new CallbackMiddleware(async () => {
+            started++;
             active++;
             max = Math.max(max, active);
-            await sleep(40);
+            if (started === 2) {
+                await gate.promise;
+            }
             active--;
         })]},
     });
 
     await engine.start();
-    await sleep(200);
+    clock.advance(5);
+    clock.advance(5);
+    clock.advance(5);
+    await yieldToOthers();
+    assert.equal(started, 2);
+    assert.equal(active, 1);
+
+    gate.resolve();
+    await engine.idle();
+    await advance(clock, engine, 5);
     await engine.stop();
 
+    assert.equal(started, 3);
     assert.equal(max, 1);
 });
 
 test('a failing automatic tick is reported and does not stop the loop', async () => {
+    const clock = new MockClock();
     const errors: unknown[] = [];
     let ticks = 0;
     const engine = new Engine({
         tickInterval: 10,
+        clock,
         onError: error => errors.push(error),
         middlewares: {tick: [new CallbackMiddleware(() => {
             ticks++;
@@ -123,11 +147,11 @@ test('a failing automatic tick is reported and does not stop the loop', async ()
     });
 
     await engine.start();
-    await sleep(100);
+    await advance(clock, engine, 10, 3);
     await engine.stop();
 
-    assert.equal(errors.length, 1);
-    assert.ok(ticks > 2);
+    assert.deepEqual(errors.map(error => (error as Error).message), ['boom']);
+    assert.equal(ticks, 4);
 });
 
 test('concurrent inputs are each handled with their own context', async () => {
@@ -137,7 +161,7 @@ test('concurrent inputs are each handled with their own context', async () => {
         middlewares: {
             input: [new CallbackMiddleware(async context => {
                 const before = context.lastInput;
-                await sleep(20);
+                await yieldToOthers();
                 seen.push([before, context.lastInput]);
             })],
             tick: [new CallbackMiddleware(context => { seen.push(context.lastInput); })],
@@ -255,29 +279,35 @@ test('lifecycle is enforced', async () => {
 });
 
 test('a stopped engine cannot be made to tick again', async () => {
+    const clock = new MockClock();
     let ticks = 0;
-    const engine = new Engine({tickInterval: 0, middlewares: {tick: [new CallbackMiddleware(() => { ticks++; })]}});
+    const engine = new Engine({tickInterval: 0, clock, middlewares: {tick: [new CallbackMiddleware(() => { ticks++; })]}});
 
     await engine.start();
     await engine.stop();
     ticks = 0;
     engine.updateSettings({tickInterval: 10});
-    await sleep(60);
+    await advance(clock, engine, 10, 6);
 
     assert.equal(ticks, 0);
+    assert.equal(clock.timerCount, 0);
 });
 
 test('time information is given to the middlewares', async () => {
-    const deltas: number[] = [];
-    const engine = new Engine({tickInterval: 0, middlewares: {tick: [new CallbackMiddleware(context => { deltas.push(context.deltaTime); })]}});
+    const clock = new MockClock(1000);
+    const seen: Array<[number, number]> = [];
+    const engine = new Engine({
+        tickInterval: 0,
+        clock,
+        middlewares: {tick: [new CallbackMiddleware(context => { seen.push([context.time, context.deltaTime]); })]},
+    });
 
     await engine.start();
-    await sleep(30);
+    clock.advance(30);
     await engine.input('x');
     await engine.stop();
 
-    assert.equal(deltas[0], 0);
-    assert.ok((deltas[1] ?? 0) >= 25, 'expected about 30ms, got '+deltas[1]);
+    assert.deepEqual(seen, [[1000, 0], [1030, 30]]);
 });
 
 test('engine can be created without any setting', async () => {
@@ -355,9 +385,11 @@ test('start runs start middlewares once, then one tick, with the same context', 
 });
 
 test('settings requested by a start middleware are applied before the loop starts', async () => {
+    const clock = new MockClock();
     let ticks = 0;
     const engine = new Engine({
         tickInterval: 1000,
+        clock,
         middlewares: {
             start: [new CallbackMiddleware(context => { context.newSettings.tickInterval = 5; })],
             tick: [new CallbackMiddleware(() => { ticks++; })],
@@ -365,17 +397,20 @@ test('settings requested by a start middleware are applied before the loop start
     });
 
     await engine.start();
-    await sleep(60);
+    ticks = 0;
+    await advance(clock, engine, 5, 4);
     await engine.stop();
 
     assert.equal(engine.tickInterval, 5);
-    assert.ok(ticks > 3, 'expected several ticks, got '+ticks);
+    assert.equal(ticks, 4);
 });
 
 test('an engine stopped by a start middleware never ticks', async () => {
+    const clock = new MockClock();
     let ticks = 0;
     const engine = new Engine({
         tickInterval: 5,
+        clock,
         middlewares: {
             start: [new CallbackMiddleware(async (_context, engine) => { await engine.stop(); })],
             tick: [new CallbackMiddleware(() => { ticks++; })],
@@ -383,10 +418,11 @@ test('an engine stopped by a start middleware never ticks', async () => {
     });
 
     await engine.start();
-    await sleep(30);
+    await advance(clock, engine, 5, 6);
 
     assert.equal(engine.state, 'stopped');
     assert.equal(ticks, 0);
+    assert.equal(clock.timerCount, 0);
 });
 
 test('an engine stopped before being started cannot be started', async () => {
@@ -451,20 +487,21 @@ test('inputs are accepted while paused', async () => {
 });
 
 test('automatic ticks continue while paused', async () => {
+    const clock = new MockClock();
     const states: RunningState[] = [];
     const engine = new Engine({
         tickInterval: 5,
+        clock,
         middlewares: {tick: [new CallbackMiddleware(context => { states.push(context.runningState); })]},
     });
 
     await engine.start();
     await engine.pause();
     states.length = 0;
-    await sleep(50);
+    await advance(clock, engine, 5, 3);
     await engine.stop();
 
-    assert.ok(states.length > 2, 'expected several ticks, got '+states.length);
-    assert.ok(states.every(state => state === 'paused'));
+    assert.deepEqual(states, ['paused', 'paused', 'paused']);
 });
 
 test('an input sent during the start waits for it to finish', async () => {
@@ -473,7 +510,7 @@ test('an input sent during the start waits for it to finish', async () => {
         tickInterval: 0,
         middlewares: {
             start: [new CallbackMiddleware(async () => {
-                await sleep(30);
+                await yieldToOthers();
                 calls.push('start');
             })],
             input: [new CallbackMiddleware(() => { calls.push('input'); })],
@@ -495,7 +532,7 @@ test('inputs waiting when the engine stops are dropped', async () => {
         tickInterval: 0,
         middlewares: {input: [new CallbackMiddleware(async (context, engine) => {
             seen.push(context.lastInput);
-            await sleep(10);
+            await yieldToOthers();
             if (context.lastInput === 'stop') {
                 await engine.stop();
             }
@@ -530,21 +567,32 @@ test('a failing input does not block the ones that follow', async () => {
 });
 
 test('inputs and automatic ticks never run at the same time', async () => {
+    const clock = new MockClock();
+    const runs: string[] = [];
     let active = 0;
     let max = 0;
-    const busy = new CallbackMiddleware(async () => {
+    const busy = (name: string) => new CallbackMiddleware(async () => {
+        runs.push(name);
         active++;
         max = Math.max(max, active);
-        await sleep(8);
+        await yieldToOthers();
         active--;
     });
-    const engine = new Engine({tickInterval: 5, middlewares: {input: [busy], tick: [busy]}});
+    const engine = new Engine({tickInterval: 5, clock, middlewares: {input: [busy('input')], tick: [busy('tick')]}});
 
     await engine.start();
-    await Promise.all(Array.from({length: 6}, (_, index) => sleep(index * 7).then(() => engine.input('input '+index))));
+    runs.length = 0;
+
+    // Everything is requested at once: three inputs, and the automatic tick that becomes due meanwhile.
+    const inputs = [engine.input('first'), engine.input('second')];
+    clock.advance(5);
+    inputs.push(engine.input('third'));
+    await Promise.all(inputs);
+    await engine.idle();
     await engine.stop();
 
     assert.equal(max, 1);
+    assert.deepEqual(runs, ['input', 'tick', 'input', 'tick', 'tick', 'input', 'tick']);
 });
 
 test('a middleware can send an input without awaiting it', async () => {
@@ -612,8 +660,9 @@ test('a halted tick stack still gets its settings applied', async () => {
 });
 
 test('update settings changes the pace of a running engine', async () => {
+    const clock = new MockClock();
     let ticks = 0;
-    const engine = new Engine({tickInterval: 0, middlewares: {tick: [new CallbackMiddleware(() => { ticks++; })]}});
+    const engine = new Engine({tickInterval: 0, clock, middlewares: {tick: [new CallbackMiddleware(() => { ticks++; })]}});
 
     await engine.start();
     ticks = 0;
@@ -622,13 +671,12 @@ test('update settings changes the pace of a running engine', async () => {
     assert.equal(engine.tickInterval, 0);
 
     engine.updateSettings({tickInterval: 5});
-    await sleep(50);
-    assert.ok(ticks > 2, 'expected several ticks, got '+ticks);
+    await advance(clock, engine, 5, 3);
+    assert.equal(ticks, 3);
 
     engine.updateSettings({tickInterval: 0});
-    const ticksWhenDisabled = ticks;
-    await sleep(30);
-    assert.equal(ticks, ticksWhenDisabled);
+    await advance(clock, engine, 5, 3);
+    assert.equal(ticks, 3);
 
     assert.throws(() => engine.updateSettings({tickInterval: Number.NaN}), /Tick interval/);
     assert.equal(engine.tickInterval, 0);
@@ -636,24 +684,29 @@ test('update settings changes the pace of a running engine', async () => {
 });
 
 test('update settings before the start only records the interval', async () => {
+    const clock = new MockClock();
     let ticks = 0;
-    const engine = new Engine({tickInterval: 0, middlewares: {tick: [new CallbackMiddleware(() => { ticks++; })]}});
+    const engine = new Engine({tickInterval: 0, clock, middlewares: {tick: [new CallbackMiddleware(() => { ticks++; })]}});
 
     engine.updateSettings({tickInterval: 5});
-    await sleep(30);
+    await advance(clock, engine, 5, 3);
     assert.equal(ticks, 0);
+    assert.equal(clock.timerCount, 0);
 
     await engine.start();
-    await sleep(40);
+    ticks = 0;
+    await advance(clock, engine, 5, 3);
     await engine.stop();
-    assert.ok(ticks > 2, 'expected several ticks, got '+ticks);
+    assert.equal(ticks, 3);
 });
 
 test('failing automatic ticks are logged by default', async (t) => {
+    const clock = new MockClock();
     const logged = t.mock.method(console, 'error', () => undefined);
     let ticks = 0;
     const engine = new Engine({
         tickInterval: 5,
+        clock,
         middlewares: {tick: [new CallbackMiddleware(() => {
             ticks++;
             if (ticks === 2) {
@@ -663,9 +716,10 @@ test('failing automatic ticks are logged by default', async (t) => {
     });
 
     await engine.start();
-    await sleep(40);
+    await advance(clock, engine, 5, 3);
     await engine.stop();
 
+    assert.equal(ticks, 4);
     assert.equal(logged.mock.callCount(), 1);
     assert.match(String(logged.mock.calls[0]?.arguments[1]), /logged failure/);
 });
@@ -695,9 +749,11 @@ test('manual ticks report their failure to the caller, not to the error handler'
 });
 
 test('delta time is measured from the previous tick, whatever triggered it', async () => {
+    const clock = new MockClock();
     const deltas: Array<[string, number]> = [];
     const engine = new Engine({
         tickInterval: 0,
+        clock,
         middlewares: {
             input: [new CallbackMiddleware(context => { deltas.push(['input', context.deltaTime]); })],
             tick: [new CallbackMiddleware(context => { deltas.push(['tick', context.deltaTime]); })],
@@ -705,27 +761,120 @@ test('delta time is measured from the previous tick, whatever triggered it', asy
     });
 
     await engine.start();
-    await sleep(20);
+    clock.advance(20);
     await engine.pause();
-    await sleep(40);
+    clock.advance(40);
     await engine.input('x');
     await engine.stop();
 
-    const [first, afterPause, input, afterInput] = deltas as [[string, number], [string, number], [string, number], [string, number]];
-    assert.deepEqual(first, ['tick', 0]);
-    assert.ok(afterPause[1] >= 15 && afterPause[1] < 40, 'unexpected delta: '+afterPause[1]);
-    assert.ok(input[1] >= 35, 'unexpected delta: '+input[1]);
-    assert.deepEqual(afterInput, ['tick', input[1]]);
+    assert.deepEqual(deltas, [['tick', 0], ['tick', 20], ['input', 40], ['tick', 40]]);
 });
 
-test('time only goes forward', async () => {
-    const times: number[] = [];
-    const engine = new Engine({tickInterval: 5, middlewares: {tick: [new CallbackMiddleware(context => { times.push(context.time); })]}});
+test('time of a run does not change while the run is in progress', async () => {
+    const clock = new MockClock();
+    const seen: Array<[number, number]> = [];
+    const engine = new Engine({
+        tickInterval: 0,
+        clock,
+        middlewares: {
+            input: [new CallbackMiddleware(context => {
+                clock.advance(500);
+                seen.push([context.time, context.deltaTime]);
+            })],
+            tick: [new CallbackMiddleware(context => { seen.push([context.time, context.deltaTime]); })],
+        },
+    });
 
     await engine.start();
-    await sleep(40);
+    seen.length = 0;
+    clock.advance(10);
+    await engine.input('x');
+    await engine.input('y');
     await engine.stop();
 
-    assert.ok(times.length > 2);
-    assert.deepEqual(times, [...times].sort((a, b) => a - b));
+    assert.deepEqual(seen, [[10, 10], [10, 10], [510, 500], [510, 500]]);
+});
+
+test('the native clock is used by default', async () => {
+    const times: number[] = [];
+    const engine = new Engine({tickInterval: 0, middlewares: {tick: [new CallbackMiddleware(context => { times.push(context.time); })]}});
+
+    const before = performance.now();
+    await engine.start();
+    await engine.stop();
+
+    assert.ok((times[0] ?? -1) >= before && (times[0] ?? Infinity) <= performance.now());
+});
+
+test('automatic ticks get the time and the delta of the clock', async () => {
+    const clock = new MockClock(100);
+    const seen: Array<[number, number]> = [];
+    const engine = new Engine({
+        tickInterval: 5,
+        clock,
+        middlewares: {tick: [new CallbackMiddleware(context => { seen.push([context.time, context.deltaTime]); })]},
+    });
+
+    await engine.start();
+    await advance(clock, engine, 5, 2);
+    await advance(clock, engine, 12);
+    await engine.stop();
+
+    // The last step covers two intervals: they give a single tick, whose delta covers the whole step.
+    assert.deepEqual(seen, [[100, 0], [105, 5], [110, 5], [122, 12]]);
+});
+
+test('idle waits for every requested run', async () => {
+    const clock = new MockClock();
+    const runs: unknown[] = [];
+    const engine = new Engine({
+        tickInterval: 5,
+        clock,
+        middlewares: {
+            input: [new CallbackMiddleware(async (context, engine) => {
+                await yieldToOthers();
+                runs.push(context.lastInput);
+                if (context.lastInput === 'first') {
+                    void engine.input('requested meanwhile');
+                }
+            })],
+            tick: [new CallbackMiddleware(async () => {
+                await yieldToOthers();
+                runs.push('tick');
+            })],
+        },
+    });
+
+    await engine.idle();
+    await engine.start();
+    runs.length = 0;
+
+    void engine.input('first');
+    clock.advance(5);
+    await engine.idle();
+    await engine.stop();
+    await engine.idle();
+
+    assert.deepEqual(runs, ['first', 'tick', 'tick', 'requested meanwhile', 'tick']);
+});
+
+test('the timers of the runtime are used by default', async () => {
+    const tickedThreeTimes = deferred();
+    let ticks = 0;
+    const engine = new Engine({
+        tickInterval: 1,
+        middlewares: {tick: [new CallbackMiddleware(() => {
+            ticks++;
+            if (ticks === 3) {
+                tickedThreeTimes.resolve();
+            }
+        })]},
+    });
+
+    await engine.start();
+    await tickedThreeTimes.promise;
+    await engine.stop();
+    await engine.idle();
+
+    assert.equal(ticks, 3);
 });

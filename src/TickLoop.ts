@@ -1,3 +1,5 @@
+import type {Clock} from "./Clock.ts";
+import {NativeClock} from "./Clock.ts";
 import {assertValidTickInterval} from "./Settings.ts";
 
 export type TickCallback = () => Promise<void>;
@@ -8,19 +10,21 @@ export type TickErrorHandler = (error: unknown) => void;
  * A tick that is still running when the next one is due makes that next one skipped: ticks never overlap.
  */
 export class TickLoop {
-    private timer: ReturnType<typeof setInterval>|null = null;
+    private cancelTimer: (() => void)|null = null;
     private started: boolean = false;
-    private ticking: boolean = false;
+    private currentTick: Promise<void>|null = null;
     private _intervalInMs: number;
     private readonly onTick: TickCallback;
     private readonly onError: TickErrorHandler;
+    private readonly clock: Clock;
 
-    public constructor(onTick: TickCallback, onError: TickErrorHandler, intervalInMs: number) {
+    public constructor(onTick: TickCallback, onError: TickErrorHandler, intervalInMs: number, clock: Clock = new NativeClock()) {
         assertValidTickInterval(intervalInMs);
 
         this.onTick = onTick;
         this.onError = onError;
         this._intervalInMs = intervalInMs;
+        this.clock = clock;
     }
 
     get intervalInMs(): number {
@@ -59,6 +63,15 @@ export class TickLoop {
         }
     }
 
+    /**
+     * Resolves once no tick is running.
+     */
+    async idle(): Promise<void> {
+        while (this.currentTick !== null) {
+            await this.currentTick;
+        }
+    }
+
     private arm(): void {
         if (this._intervalInMs === 0) {
             // No timer if there is no interval.
@@ -66,28 +79,33 @@ export class TickLoop {
             return;
         }
 
-        this.timer = setInterval(() => this.fire(), this._intervalInMs);
+        this.cancelTimer = this.clock.setInterval(this._intervalInMs, () => this.fire());
     }
 
     private disarm(): void {
-        if (this.timer !== null) {
-            clearInterval(this.timer);
-            this.timer = null;
+        if (this.cancelTimer !== null) {
+            this.cancelTimer();
+            this.cancelTimer = null;
         }
     }
 
     private fire(): void {
-        if (this.ticking) {
+        if (this.currentTick !== null) {
             return;
         }
 
-        this.ticking = true;
+        let tick: Promise<void>;
 
-        Promise.resolve()
-            .then(() => this.onTick())
+        try {
+            tick = Promise.resolve(this.onTick());
+        } catch (error) {
+            tick = Promise.reject(error);
+        }
+
+        this.currentTick = tick
             .catch((error: unknown) => this.onError(error))
             .finally(() => {
-                this.ticking = false;
+                this.currentTick = null;
             });
     }
 }

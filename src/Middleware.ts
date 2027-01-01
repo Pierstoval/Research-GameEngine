@@ -27,7 +27,7 @@ export type StateContext = {
     // Settings to apply during the run, around its tick. They are dropped if the run fails before that.
     readonly newSettings: Partial<RuntimeSettings>;
 
-    // Monotonic time of the run, in milliseconds.
+    // Time of the run, in milliseconds, as given by the engine's clock.
     readonly time: number;
 
     // Milliseconds elapsed since the previous tick, "0" when there was none.

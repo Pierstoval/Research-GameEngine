@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {assertValidTickInterval, TickLoop} from '../index.ts';
-import {sleep} from './helpers.ts';
+import {assertValidTickInterval, MockClock, TickLoop} from '../index.ts';
+import {advance, deferred} from './helpers.ts';
 
 const ignore = () => undefined;
 
@@ -24,97 +24,143 @@ test('loop refuses invalid intervals', () => {
 });
 
 test('loop does not tick before it is started nor after it is stopped', async () => {
+    const clock = new MockClock();
     let ticks = 0;
-    const loop = new TickLoop(async () => { ticks++; }, ignore, 5);
+    const loop = new TickLoop(async () => { ticks++; }, ignore, 5, clock);
 
     assert.equal(loop.isStarted, false);
-    await sleep(30);
+    await advance(clock, loop, 5, 3);
     assert.equal(ticks, 0);
+    assert.equal(clock.timerCount, 0);
 
     loop.start();
     assert.equal(loop.isStarted, true);
-    await sleep(40);
+    await advance(clock, loop, 5, 3);
     loop.stop();
     assert.equal(loop.isStarted, false);
+    assert.equal(ticks, 3);
+    assert.equal(clock.timerCount, 0);
 
-    const ticksWhenStopped = ticks;
-    assert.ok(ticksWhenStopped > 1);
-    await sleep(30);
-    assert.equal(ticks, ticksWhenStopped);
+    await advance(clock, loop, 5, 3);
+    assert.equal(ticks, 3);
 });
 
 test('loop can be stopped several times and started again', async () => {
+    const clock = new MockClock();
     let ticks = 0;
-    const loop = new TickLoop(async () => { ticks++; }, ignore, 5);
+    const loop = new TickLoop(async () => { ticks++; }, ignore, 5, clock);
 
     loop.stop();
     loop.start();
     loop.stop();
     loop.stop();
     loop.start();
-    await sleep(30);
+    assert.equal(clock.timerCount, 1);
+    await advance(clock, loop, 5, 2);
     loop.stop();
 
-    assert.ok(ticks > 0);
+    assert.equal(ticks, 2);
 });
 
 test('a started loop with no interval never ticks, until it gets one', async () => {
+    const clock = new MockClock();
     let ticks = 0;
-    const loop = new TickLoop(async () => { ticks++; }, ignore, 0);
+    const loop = new TickLoop(async () => { ticks++; }, ignore, 0, clock);
 
     loop.start();
     assert.equal(loop.isStarted, true);
     assert.throws(() => loop.start(), /already started/);
-    await sleep(30);
+    assert.equal(clock.timerCount, 0);
+    await advance(clock, loop, 1000);
     assert.equal(ticks, 0);
 
     loop.updateInterval(5);
-    await sleep(30);
-    assert.ok(ticks > 0);
+    await advance(clock, loop, 5, 2);
+    assert.equal(ticks, 2);
 
     loop.updateInterval(0);
-    const ticksWhenDisabled = ticks;
-    await sleep(30);
+    assert.equal(clock.timerCount, 0);
+    await advance(clock, loop, 5, 2);
     loop.stop();
-    assert.equal(ticks, ticksWhenDisabled);
+    assert.equal(ticks, 2);
 });
 
 test('changing the interval of a started loop changes its pace', async () => {
-    let ticks = 0;
-    const loop = new TickLoop(async () => { ticks++; }, ignore, 1000);
+    const clock = new MockClock();
+    const tickedAt: number[] = [];
+    const loop = new TickLoop(async () => { tickedAt.push(clock.now()); }, ignore, 1000, clock);
 
     loop.start();
-    await sleep(40);
-    assert.equal(ticks, 0);
+    await advance(clock, loop, 40);
+    assert.deepEqual(tickedAt, []);
+
+    // The new interval is counted from the change.
+    loop.updateInterval(5);
+    await advance(clock, loop, 5, 3);
+    loop.stop();
+
+    assert.deepEqual(tickedAt, [45, 50, 55]);
+    assert.equal(clock.timerCount, 0);
+});
+
+test('changing the interval of a stopped loop does not start it', async () => {
+    const clock = new MockClock();
+    let ticks = 0;
+    const loop = new TickLoop(async () => { ticks++; }, ignore, 10, clock);
 
     loop.updateInterval(5);
-    await sleep(60);
+    await advance(clock, loop, 5, 3);
+    assert.equal(ticks, 0);
+    assert.equal(loop.intervalInMs, 5);
+
+    loop.start();
+    await advance(clock, loop, 5, 3);
     loop.stop();
-    assert.ok(ticks > 3, 'expected several ticks, got '+ticks);
+    assert.equal(ticks, 3);
 });
 
 test('a tick that is still running makes the next ones skipped', async () => {
+    const clock = new MockClock();
+    const gate = deferred();
     let started = 0;
-    let active = 0;
-    let max = 0;
+    let finished = 0;
     const loop = new TickLoop(async () => {
         started++;
-        active++;
-        max = Math.max(max, active);
-        await sleep(50);
-        active--;
-    }, ignore, 5);
+        await gate.promise;
+        finished++;
+    }, ignore, 5, clock);
 
     loop.start();
-    await sleep(130);
-    loop.stop();
-    await sleep(60);
+    clock.advance(5);
+    clock.advance(5);
+    clock.advance(5);
+    assert.equal(started, 1);
+    assert.equal(finished, 0);
 
-    assert.equal(max, 1);
-    assert.ok(started >= 2 && started <= 3, 'expected 2 or 3 ticks, got '+started);
+    gate.resolve();
+    await loop.idle();
+    assert.equal(finished, 1);
+
+    await advance(clock, loop, 5);
+    loop.stop();
+    assert.equal(started, 2);
+    assert.equal(finished, 2);
+});
+
+test('several intervals elapsed at once give a single tick', async () => {
+    const clock = new MockClock();
+    let ticks = 0;
+    const loop = new TickLoop(async () => { ticks++; }, ignore, 5, clock);
+
+    loop.start();
+    await advance(clock, loop, 50);
+    loop.stop();
+
+    assert.equal(ticks, 1);
 });
 
 test('loop reports failures and keeps ticking', async () => {
+    const clock = new MockClock();
     const errors: unknown[] = [];
     let ticks = 0;
     const loop = new TickLoop(
@@ -129,12 +175,42 @@ test('loop reports failures and keeps ticking', async () => {
         },
         error => errors.push(error),
         5,
+        clock,
     );
 
     loop.start();
-    await sleep(60);
+    await advance(clock, loop, 5, 3);
     loop.stop();
 
     assert.deepEqual(errors.map(error => (error as Error).message), ['synchronous', 'asynchronous']);
-    assert.ok(ticks > 2);
+    assert.equal(ticks, 3);
+});
+
+test('idle resolves when no tick is running', async () => {
+    const clock = new MockClock();
+    const loop = new TickLoop(async () => undefined, ignore, 5, clock);
+
+    await loop.idle();
+    loop.start();
+    await loop.idle();
+    loop.stop();
+    await loop.idle();
+});
+
+test('loop uses the timers of the runtime by default', async () => {
+    const tickedTwice = deferred();
+    let ticks = 0;
+    const loop = new TickLoop(async () => {
+        ticks++;
+        if (ticks === 2) {
+            tickedTwice.resolve();
+        }
+    }, ignore, 1);
+
+    loop.start();
+    await tickedTwice.promise;
+    loop.stop();
+    await loop.idle();
+
+    assert.equal(ticks, 2);
 });

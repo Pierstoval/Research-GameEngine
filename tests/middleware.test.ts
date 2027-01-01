@@ -2,21 +2,27 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {MiddlewareInterface} from '../index.ts';
 import {CallbackMiddleware, Engine, StackMiddleware, UpdateSettingsMiddleware} from '../index.ts';
-import {createContext, sleep} from './helpers.ts';
+import {createContext, deferred, yieldToOthers} from './helpers.ts';
 
 const engine = new Engine({tickInterval: 0});
 
 test('stack runs its middlewares in order and waits for each of them', async () => {
     const calls: string[] = [];
+    const gate = deferred();
     const stack = new StackMiddleware([
         new CallbackMiddleware(async () => {
-            await sleep(20);
+            await gate.promise;
             calls.push('slow');
         }),
         new CallbackMiddleware(() => { calls.push('fast'); }),
     ]);
 
-    assert.equal(await stack.handle(createContext(), engine), undefined);
+    const handled = stack.handle(createContext(), engine);
+    await yieldToOthers();
+    assert.deepEqual(calls, []);
+
+    gate.resolve();
+    assert.equal(await handled, undefined);
     assert.deepEqual(calls, ['slow', 'fast']);
 });
 

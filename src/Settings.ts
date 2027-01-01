@@ -1,3 +1,4 @@
+import type {Clock} from "./Clock.ts";
 import type {MiddlewareInterface} from "./Middleware.ts";
 
 /**
@@ -23,6 +24,11 @@ export type Settings = Partial<RuntimeSettings> & {
     // Receives the errors thrown by automatic ticks, as nobody awaits them.
     // Defaults to logging them with "console.error".
     onError?: (error: unknown) => void,
+
+    // Source of "context.time" and "context.deltaTime", and trigger of the automatic ticks.
+    // Defaults to the runtime's monotonic clock and timers.
+    // Automated tests can give a "MockClock" to control time entirely.
+    clock?: Clock,
 
     middlewares?: {
         // First and only launch of the game. If no current scene is available, it'll usually render one.

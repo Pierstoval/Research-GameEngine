@@ -17,5 +17,8 @@ How it works:
 * A middleware returning `false` halts its stack. A middleware that throws aborts the whole run.
 * A tick happens at every `tickInterval`, and also right after `start`, `input`, `pause` and `resume`.
   Set `tickInterval` to `0` to tick only on these manual actions.
+* `context.time`, `context.deltaTime` and the automatic ticks all come from the `clock` setting, which defaults to
+  the runtime's clock and timers. In automated tests, give a `MockClock`, move time with `clock.advance()`,
+  then `await engine.idle()` to let the ticks it triggered finish.
 * From inside a middleware, never `await` `engine.input()`, `engine.pause()` or `engine.resume()`:
   they wait for the current run to finish. Call them without `await`.
